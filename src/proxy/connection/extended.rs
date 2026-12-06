@@ -234,6 +234,7 @@ impl ConnectionState {
             sql,
             &mut self.cacheability_cache,
             &self.function_catalog.load(),
+            &self.clock_predicates,
         );
         let (sql_type, effects) = match analyzed {
             Ok(Action::CacheCheck(ast)) => {

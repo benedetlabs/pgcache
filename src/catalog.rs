@@ -22,7 +22,7 @@ use crate::oid::{Oid, TypeOid};
 
 mod function;
 
-pub(crate) use function::is_settings_stable;
+pub(crate) use function::{is_clock_predicate_function, is_settings_stable};
 pub use function::{
     FUNCTION_CATALOG_SQL, FunctionCatalog, FunctionFacts, FunctionKind, FunctionRow,
     FunctionVolatility, PathFunctions, SharedFunctionCatalog, is_sql_form, schema_is_builtin,

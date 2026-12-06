@@ -48,6 +48,9 @@ pub(super) enum TransactionForwardReason {
     IsolationUnknown,
     /// REPEATABLE READ or SERIALIZABLE: the read must see the block's snapshot.
     IsolationStrict,
+    /// A query whose `WHERE` clause calls `now()` (or similar clock function):
+    /// inside an explicit transaction block `now()` is origin's `transaction_timestamp()`.
+    ClockPredicate,
 }
 
 impl ConnectionState {
@@ -102,16 +105,25 @@ impl ConnectionState {
 
     /// Whether a cacheable read may be served from cache given the current
     /// transaction state: outside a block always; inside one only when the
-    /// block is healthy and started at READ COMMITTED.
-    pub(super) fn transaction_serve_check(&self) -> Result<(), TransactionForwardReason> {
+    /// block is healthy, started at READ COMMITTED, and the read has no clock
+    /// predicate in `WHERE`.
+    pub(super) fn transaction_serve_check(
+        &self,
+        has_clock_where: bool,
+    ) -> Result<(), TransactionForwardReason> {
         match self.transaction_status {
             TransactionStatus::Idle => Ok(()),
             TransactionStatus::Failed => Err(TransactionForwardReason::Failed),
-            TransactionStatus::InTransaction => match self.block_isolation {
-                IsolationState::Known(IsolationLevel::ReadCommitted) => Ok(()),
-                IsolationState::Known(_) => Err(TransactionForwardReason::IsolationStrict),
-                IsolationState::Unknown => Err(TransactionForwardReason::IsolationUnknown),
-            },
+            TransactionStatus::InTransaction => {
+                if has_clock_where {
+                    return Err(TransactionForwardReason::ClockPredicate);
+                }
+                match self.block_isolation {
+                    IsolationState::Known(IsolationLevel::ReadCommitted) => Ok(()),
+                    IsolationState::Known(_) => Err(TransactionForwardReason::IsolationStrict),
+                    IsolationState::Unknown => Err(TransactionForwardReason::IsolationUnknown),
+                }
+            }
         }
     }
 

@@ -156,6 +156,7 @@ impl WriterRegistration {
     ) -> CacheResult<SubsumptionResult> {
         let fingerprint = identity.fingerprint;
         let bound = Arc::clone(&resolution.bound);
+        let stamp_query = Arc::clone(resolution.relaxed.as_ref().unwrap_or(&resolution.bound));
         let read_facts = Arc::clone(&resolution.read_facts);
         let serve_shape = Arc::clone(&resolution.serve_shape);
         let max_limit = resolution.max_limit;
@@ -177,7 +178,7 @@ impl WriterRegistration {
                 reference_only,
             }),
         };
-        Ok(subsumed_ready_mark(core, fingerprint, at, cover).await)
+        Ok(subsumed_ready_mark(core, fingerprint, at, &stamp_query, cover).await)
     }
 }
 
@@ -189,14 +190,16 @@ pub(super) async fn subsumed_ready_mark(
     core: &mut WriterCore,
     fingerprint: Fingerprint,
     at: ServingAt,
+    stamp_query: &ResolvedQuery,
     cover: SubsumptionCover,
 ) -> SubsumptionResult {
     let subsume_start = Instant::now();
     let generation = at.generation;
     let serving = &at.serving;
     // Running the query under the new generation stamps the rows it reads,
-    // which the subsumer already holds.
-    let stamp_sql = serving.bound.sql();
+    // which the subsumer already holds (for relaxed clock queries, `stamp_query`
+    // is the relaxed form so rows entering the window later stay protected).
+    let stamp_sql = stamp_query.sql();
 
     // Stamp rows: SET generation, execute query, reset generation
     let set_gen_sql = format!("SET mem.query_generation = {generation}");

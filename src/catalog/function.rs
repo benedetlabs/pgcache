@@ -500,9 +500,25 @@ const SETTINGS_STABLE_FUNCTIONS: &[&str] = &[
     "jsonb_agg_strict",
 ];
 
+/// Zero-argument builtin clock functions admissible in `WHERE` when
+/// `clock_predicates.mode = "relax"` is enabled (ADR-075).
+const CLOCK_PREDICATE_FUNCTIONS: &[&str] = &[
+    "now",
+    "transaction_timestamp",
+    "statement_timestamp",
+];
+
 /// Whether `name` is one of the stable builtins a SELECT list may call.
 pub(crate) fn is_settings_stable(name: &str) -> bool {
     SETTINGS_STABLE_FUNCTIONS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(name))
+}
+
+/// Whether `name` is one of the zero-arg clock builtins admissible in `WHERE`
+/// under opt-in clock-predicate relaxation (ADR-075).
+pub(crate) fn is_clock_predicate_function(name: &str) -> bool {
+    CLOCK_PREDICATE_FUNCTIONS
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(name))
 }

@@ -30,8 +30,10 @@ use crate::query::Fingerprint;
 use crate::query::ast::rope::{NodeKind, QueryTree};
 use crate::query::keying_settings::KeyingSettings;
 use crate::query::resolve::{ResolvedQuery, TableSlot};
-use crate::query::transform::{InlinedCall, query_tree_term_fragments_replace};
-use crate::settings::TableVerdict;
+use crate::query::transform::{
+    InlinedCall, query_clock_predicates_relax, query_tree_term_fragments_replace,
+};
+use crate::settings::{ClockPredicatesMode, TableVerdict};
 
 /// Resolve schema for a table: use explicit schema if provided, otherwise lookup via search path.
 async fn table_schema_resolve(
@@ -156,6 +158,7 @@ async fn functions_resolve(
     tree: &QueryTree,
     search_path: &[&str],
     inlined: &[InlinedCall],
+    clock_mode: ClockPredicatesMode,
 ) -> CacheResult<Vec<FunctionOid>> {
     let catalog = core.function_catalog.load_full();
     let mut oids = Vec::new();
@@ -212,7 +215,7 @@ async fn functions_resolve(
         catalog: &catalog,
         search_path,
     };
-    CacheableQuery::cacheable(tree, &on_path).map_err(|e| {
+    CacheableQuery::cacheable_with(tree, &on_path, clock_mode).map_err(|e| {
         if let CacheabilityError::NonImmutableFunction { function }
         | CacheabilityError::VolatileFunction { function } = e
         {
@@ -324,11 +327,13 @@ async fn query_bind_canonical(
     // A policy applied at two references records its calls twice.
     let mut seen = HashSet::new();
     inlined_calls.retain(|call| seen.insert(call.clone()));
+    let clock_mode = core.clock_predicates_mode_for(&resolution.bound);
     let function_oids = functions_resolve(
         core,
         resolution.bound.tree(),
         &search_path(keying),
         &inlined_calls,
+        clock_mode,
     )
     .await?;
     // An inlined function is called all the same at origin: the hit needs
@@ -451,6 +456,7 @@ fn resolution_limits(
 /// resolution is never built for it.
 pub(super) struct BoundQuery {
     pub(super) bound: SharedResolvedQuery,
+    pub(super) relaxed: Option<SharedResolvedQuery>,
     function_oids: Vec<FunctionOid>,
     user_max_limit: Option<u64>,
     reference_only: bool,
@@ -505,8 +511,15 @@ impl WriterRegistration {
             .map_err(|e| e.context_transform(CacheError::from))
             .attach_loc("enum order-dependence gate")?;
 
+        let relaxed = if core.clock_predicates_mode_for(&bound) == ClockPredicatesMode::Relax {
+            query_clock_predicates_relax(&bound).map(Arc::new)
+        } else {
+            None
+        };
+
         Ok(BoundQuery {
             bound,
+            relaxed,
             function_oids,
             user_max_limit,
             reference_only,
@@ -525,17 +538,19 @@ impl WriterRegistration {
     ) -> CacheResult<QueryResolution> {
         let BoundQuery {
             bound,
+            relaxed,
             function_oids,
             user_max_limit,
             reference_only,
         } = query;
 
         let serve_shape = serve_shape_render(&bound);
+        let coverage = relaxed.as_ref().unwrap_or(&bound);
 
         // Decorrelate once; the shape gate and admission read the result,
         // and `query_register` / MV setup reuse `shape_gate`.
         let decorrelated =
-            query_decorrelate_checked(&bound, &self.aggregate_functions)?.map(Arc::new);
+            query_decorrelate_checked(coverage, &self.aggregate_functions)?.map(Arc::new);
         let recompute_per_hit =
             query_tree_has_stable_call(bound.tree(), &**core.function_catalog.load());
         let shape_gate = shape_gate_classify(
@@ -544,18 +559,24 @@ impl WriterRegistration {
             &self.aggregate_functions,
             recompute_per_hit,
         );
-        let (max_limit, mv_limit) = resolution_limits(
-            &bound,
-            decorrelated.as_deref(),
-            &self.aggregate_functions,
-            user_max_limit,
-        );
+        // Relaxed clock queries cannot cap population rows with LIMIT: rows
+        // sliding out of the clock predicate would shrink the cached top-N.
+        let (max_limit, mv_limit) = if relaxed.is_some() {
+            (None, None)
+        } else {
+            resolution_limits(
+                &bound,
+                decorrelated.as_deref(),
+                &self.aggregate_functions,
+                user_max_limit,
+            )
+        };
 
         let uq_start = Instant::now();
         let relation_oids = self.update_queries_register(
             core,
             fingerprint,
-            &bound,
+            coverage,
             decorrelated.as_ref(),
             max_limit.is_some(),
         )?;
@@ -564,13 +585,14 @@ impl WriterRegistration {
             .resolve_update_queries_register
             .record(uq_start.elapsed().as_secs_f64());
 
-        let population = decorrelated.unwrap_or_else(|| Arc::clone(&bound));
-        let read_facts = Arc::new(ReadFacts::build(&bound));
+        let population = decorrelated.unwrap_or_else(|| Arc::clone(coverage));
+        let read_facts = Arc::new(ReadFacts::build(coverage));
         Ok(QueryResolution {
             serve_shape,
             relation_oids,
             function_oids,
             bound,
+            relaxed,
             read_facts,
             population,
             max_limit,

@@ -5,20 +5,23 @@
 
 use std::sync::Arc;
 
+use rootcause::Report;
 use tracing::{error, trace};
 
 use super::{PopulationTarget, WriterRegistration};
-use crate::cache::CacheResult;
 use crate::cache::messages::SubsumptionResult;
 use crate::cache::types::{QueryServing, ServingAt, SharedResolvedQuery};
 use crate::cache::writer::core::WriterCore;
 use crate::cache::writer::subsumption::subsumed_ready_mark;
+use crate::cache::{CacheError, CacheResult};
 use crate::query::Fingerprint;
+use crate::query::transform::resolved_query_fixes_primary_key;
 use crate::result::error_chain_format;
 
 /// What a parked entry needs to be stamped or populated.
 struct WaitingQuery {
     population: SharedResolvedQuery,
+    relaxed: Option<SharedResolvedQuery>,
     at: ServingAt,
 }
 
@@ -56,6 +59,7 @@ impl WriterCore {
         }
         Some(WaitingQuery {
             population: Arc::clone(&query.population),
+            relaxed: query.relaxed.clone(),
             at: ServingAt {
                 generation: query.generation,
                 serving: Arc::new(QueryServing {
@@ -105,24 +109,30 @@ impl WriterRegistration {
         let Some(waiting) = core.waiting_query_take(parent, child) else {
             return Ok(());
         };
-        let bound = Arc::clone(&waiting.at.serving.bound);
-        let join = bound.predicates().join_region();
-        match self.subsumption_check(core, child, &bound, join) {
+        let coverage = Arc::clone(waiting.relaxed.as_ref().unwrap_or(&waiting.at.serving.bound));
+        let join = coverage.predicates().join_region();
+        match self.subsumption_check(core, child, &coverage, join) {
             Some(cover) => {
                 let generation = waiting.at.generation;
                 let max_limit = waiting.at.serving.max_limit;
                 if let SubsumptionResult::Subsumed { .. } =
-                    subsumed_ready_mark(core, child, waiting.at, cover).await
+                    subsumed_ready_mark(core, child, waiting.at, &coverage, cover).await
                 {
                     trace!("query {child} stamped after waiting on {parent}");
                     return Ok(());
                 }
+                if waiting.relaxed.is_some() && !resolved_query_fixes_primary_key(&coverage) {
+                    return Err(Report::from(CacheError::ClockPredicateUnbounded));
+                }
                 self.waiter_populate(core, child, generation, &waiting.population, max_limit)
             }
             None => {
-                if let Some(next) = self.subsumption_pending_parent(core, child, &bound, join) {
+                if let Some(next) = self.subsumption_pending_parent(core, child, &coverage, join) {
                     core.query_park(child, next);
                     return Ok(());
+                }
+                if waiting.relaxed.is_some() && !resolved_query_fixes_primary_key(&coverage) {
+                    return Err(Report::from(CacheError::ClockPredicateUnbounded));
                 }
                 let generation = waiting.at.generation;
                 let max_limit = waiting.at.serving.max_limit;

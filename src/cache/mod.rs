@@ -419,5 +419,10 @@ error_set! {
         SessionTermValues {
             reason: EcoString,
         },
+        /// A query with a clock predicate in `WHERE` (`now()`, etc.) under
+        /// `clock_predicates.mode = "relax"` has neither bounded primary-key
+        /// constraints nor a covering cached parent (ADR-075).
+        #[display("Clock predicate requires primary-key filter or covering cached parent")]
+        ClockPredicateUnbounded,
     }
 }

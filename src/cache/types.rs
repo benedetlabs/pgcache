@@ -199,6 +199,10 @@ pub struct CachedQuery {
     /// redefinition on origin evicts by (PGC-578).
     pub function_oids: Vec<FunctionOid>,
     pub bound: SharedResolvedQuery,
+    /// When clock predicates in `WHERE` were relaxed (ADR-075), the stripped
+    /// query used for population, CDC maintenance, subsumption, and generation
+    /// stamping; `None` for normal queries.
+    pub(crate) relaxed: Option<SharedResolvedQuery>,
     /// What a hit on `bound` must prove, built once with it.
     pub(crate) read_facts: SharedReadFacts,
     /// The tree population reads: the decorrelated form of `bound`, or

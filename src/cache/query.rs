@@ -8,18 +8,20 @@ use crate::query::ast::NodeId;
 use crate::query::ast::rope::{Body, QueryTree, Select};
 use crate::query::transform::{
     AstTransformResult, FunctionInlineError, Inlined, InlinedCall, query_tree_functions_inline,
+    query_tree_has_clock_where, query_tree_is_single_base_table_select,
     query_tree_parameters_replace_remapped, query_tree_setting_names, query_tree_term_fragments,
 };
 #[cfg(feature = "proxy")]
 use crate::query::transform::{
     FoldedTerm, SessionTermContext, SessionTermError, query_tree_term_fragments_fold,
 };
+use crate::settings::{ClockPredicatesMode, ClockPredicatesSettings};
 
 mod cacheability;
 mod limit;
 mod request;
 
-use cacheability::{query_cacheable, references_system_catalog};
+use cacheability::{query_cacheable_with, references_system_catalog};
 #[cfg(feature = "proxy")]
 pub(crate) use cacheability::{
     query_tree_has_stable_call, query_tree_has_user_function,
@@ -109,6 +111,9 @@ pub struct CacheableQuery {
     /// inlining order: the writer checks each resolves on the session's
     /// search_path to the function inlined and records its oid.
     inlined_calls: Vec<InlinedCall>,
+    /// Whether the single-table root `WHERE` clause calls a zero-arg clock
+    /// function (`now()`, etc.), admitted under `clock_predicates.mode = "relax"`.
+    has_clock_where: bool,
 }
 
 impl CacheableQuery {
@@ -137,6 +142,11 @@ impl CacheableQuery {
         &self.inlined_calls
     }
 
+    /// Whether the query's `WHERE` clause calls a clock function (`now()`, etc.).
+    pub fn has_clock_where(&self) -> bool {
+        self.has_clock_where
+    }
+
     /// The query's fragments folded under `context`, in pre-order, for the
     /// key and for the writer's substitution; a term the session cannot
     /// supply is the reason the read forwards.
@@ -163,11 +173,13 @@ impl CacheableQuery {
         };
         setting_names.sort();
         setting_names.dedup();
+        let has_clock_where = query_tree_has_clock_where(&tree);
         CacheableQuery {
             tree,
             term_fragments,
             setting_names,
             inlined_calls,
+            has_clock_where,
         }
     }
 
@@ -200,6 +212,7 @@ impl CacheableQuery {
             term_fragments,
             setting_names: self.setting_names.clone(),
             inlined_calls: self.inlined_calls.clone(),
+            has_clock_where: self.has_clock_where,
         })
     }
 }
@@ -215,12 +228,23 @@ impl CacheableQuery {
         tree: &QueryTree,
         functions: &dyn FunctionFacts,
     ) -> Result<(), CacheabilityError> {
+        Self::cacheable_with(tree, functions, ClockPredicatesMode::Off)
+    }
+
+    /// [`Self::cacheable`] under an explicit `ClockPredicatesMode`.
+    pub fn cacheable_with(
+        tree: &QueryTree,
+        functions: &dyn FunctionFacts,
+        mode: ClockPredicatesMode,
+    ) -> Result<(), CacheabilityError> {
         // System catalogs (pg_catalog, pg_toast, unqualified pg_* relations) can't
         // be logically replicated, so registration against the cache db fails with
         // "unacceptable schema name". Reject up front and forward to origin —
         // e.g. psql's \d, which queries pg_class/pg_namespace.
         references_system_catalog(tree)?;
-        query_cacheable(tree.root(), functions)
+        let allow_clock_where =
+            mode == ClockPredicatesMode::Relax && query_tree_is_single_base_table_select(tree);
+        query_cacheable_with(tree.root(), functions, allow_clock_where)
     }
 
     /// Build a cacheable query: the inlinable sql function bodies take
@@ -231,6 +255,15 @@ impl CacheableQuery {
         tree: QueryTree,
         functions: &dyn FunctionFacts,
     ) -> Result<Self, CacheabilityError> {
+        Self::try_new_with(tree, functions, &ClockPredicatesSettings::default())
+    }
+
+    /// [`Self::try_new`] under `clock_predicates`.
+    pub fn try_new_with(
+        tree: QueryTree,
+        functions: &dyn FunctionFacts,
+        clock_predicates: &ClockPredicatesSettings,
+    ) -> Result<Self, CacheabilityError> {
         let inlined = Self::inline(&tree, functions)?;
         Self::validated(
             inlined.unwrap_or(Inlined {
@@ -238,6 +271,7 @@ impl CacheableQuery {
                 calls: Vec::new(),
             }),
             functions,
+            clock_predicates,
         )
     }
 
@@ -247,6 +281,15 @@ impl CacheableQuery {
         tree: &QueryTree,
         functions: &dyn FunctionFacts,
     ) -> Result<Self, CacheabilityError> {
+        Self::classify_with(tree, functions, &ClockPredicatesSettings::default())
+    }
+
+    /// [`Self::classify`] under `clock_predicates`.
+    pub fn classify_with(
+        tree: &QueryTree,
+        functions: &dyn FunctionFacts,
+        clock_predicates: &ClockPredicatesSettings,
+    ) -> Result<Self, CacheabilityError> {
         let inlined = Self::inline(tree, functions)?;
         Self::validated(
             inlined.unwrap_or_else(|| Inlined {
@@ -254,6 +297,7 @@ impl CacheableQuery {
                 calls: Vec::new(),
             }),
             functions,
+            clock_predicates,
         )
     }
 
@@ -271,8 +315,16 @@ impl CacheableQuery {
     fn validated(
         Inlined { tree, calls }: Inlined,
         functions: &dyn FunctionFacts,
+        clock_predicates: &ClockPredicatesSettings,
     ) -> Result<Self, CacheabilityError> {
-        Self::cacheable(&tree, functions)?;
+        let mode = if clock_predicates.mode == ClockPredicatesMode::Relax
+            && clock_predicates.allows_written_tables(tree.table_names())
+        {
+            ClockPredicatesMode::Relax
+        } else {
+            ClockPredicatesMode::Off
+        };
+        Self::cacheable_with(&tree, functions, mode)?;
         Ok(CacheableQuery::from_tree(tree, calls))
     }
 }

@@ -550,6 +550,7 @@ fn base_toml_config() -> SettingsToml {
         pinned_queries: None,
         pinned_tables: None,
         telemetry: None,
+        clock_predicates: None,
     }
 }
 
@@ -1795,4 +1796,87 @@ fn test_config_file_create_without_a_required_flag_writes_nothing() {
 
     assert!(err.to_string().contains("num_workers"), "{err}");
     assert!(!path.exists());
+}
+
+#[test]
+fn test_clock_predicates_defaults_to_off() {
+    let config = base_toml_config();
+    let settings = settings_build(CliArgs::default(), Some(config), None).expect("build settings");
+    assert_eq!(settings.clock_predicates, ClockPredicatesSettings::default());
+    assert!(!settings.clock_predicates.is_enabled());
+    assert!(!settings.clock_predicates.allows_table("public", "kv"));
+}
+
+#[test]
+fn test_clock_predicates_toml_and_cli_overrides() {
+    let toml_text = r#"
+num_workers = 2
+
+[origin]
+host = "localhost"
+port = 5432
+user = "postgres"
+database = "app"
+
+[cache]
+host = "localhost"
+port = 5433
+user = "postgres"
+database = "cache"
+
+[cdc]
+publication_name = "pub"
+slot_name = "slot"
+
+[listen]
+socket = "127.0.0.1:6432"
+
+[clock_predicates]
+mode = "relax"
+tables = ["kv", "app.Sessions"]
+"#;
+    let config: SettingsToml = toml::from_str(toml_text).expect("parse TOML");
+    let settings = settings_build(CliArgs::default(), Some(config), None).expect("build settings");
+    assert_eq!(settings.clock_predicates.mode, ClockPredicatesMode::Relax);
+    assert!(settings.clock_predicates.allows_table("public", "kv"));
+    assert!(settings.clock_predicates.allows_table("other", "KV"));
+    assert!(settings.clock_predicates.allows_table("app", "sessions"));
+    assert!(!settings.clock_predicates.allows_table("public", "sessions"));
+    assert!(!settings.clock_predicates.allows_table("public", "other"));
+    assert!(
+        settings
+            .clock_predicates
+            .allows_written_tables([(None, "sessions")])
+    );
+    assert!(
+        !settings
+            .clock_predicates
+            .allows_written_tables([(Some("public"), "sessions")])
+    );
+
+    // CLI flags override TOML mode and table list.
+    let mut config2: SettingsToml = toml::from_str(toml_text).expect("parse TOML");
+    config2.clock_predicates = Some(ClockPredicatesToml {
+        mode: Some(ClockPredicatesMode::Off),
+        tables: Some(vec!["ignored".to_owned()]),
+    });
+    let args = CliArgs {
+        clock_predicates_mode: Some(ClockPredicatesMode::Relax),
+        clock_predicates_tables: Some("kv, cache.items".to_owned()),
+        ..Default::default()
+    };
+    let overridden = settings_build(args, Some(config2), None).expect("build settings");
+    assert_eq!(overridden.clock_predicates.mode, ClockPredicatesMode::Relax);
+    assert!(overridden.clock_predicates.allows_table("public", "kv"));
+    assert!(overridden.clock_predicates.allows_table("cache", "items"));
+    assert!(!overridden.clock_predicates.allows_table("public", "ignored"));
+}
+
+#[test]
+fn test_clock_predicates_empty_tables_allows_all_when_enabled() {
+    let blank = vec![" ".to_owned(), String::new()];
+    let cp = ClockPredicatesSettings::new(ClockPredicatesMode::Relax, Some(&blank));
+    assert!(cp.allows_table("public", "anything"));
+    assert!(cp.allows_written_tables([(None, "anything")]));
+    assert!(!cp.allows_written_tables(std::iter::empty()));
 }
