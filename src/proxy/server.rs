@@ -26,7 +26,7 @@ use crate::{
     catalog::{FunctionCatalog, FunctionVolatility, SharedFunctionCatalog},
     pg::{cdc::replication_cleanup, connect},
     query::ast::query_tree_convert_raw,
-    settings::{Settings, SslMode},
+    settings::{ClockPredicatesSettings, Settings, SslMode},
     telemetry, tls,
 };
 
@@ -119,13 +119,15 @@ fn pinned_queries_validate(
                     return None;
                 }
             };
-            let cacheable_query = match CacheableQuery::try_new(tree, function_catalog) {
-                Ok(cq) => cq,
-                Err(e) => {
-                    tracing::warn!("pinned query not cacheable, skipping: {sql} ({e})");
-                    return None;
-                }
-            };
+            let cacheable_query =
+                match CacheableQuery::try_new_with(tree, function_catalog, &settings.clock_predicates)
+                {
+                    Ok(cq) => cq,
+                    Err(e) => {
+                        tracing::warn!("pinned query not cacheable, skipping: {sql} ({e})");
+                        return None;
+                    }
+                };
             info!("pinned query validated: {sql}");
             Some(PinnedQuery {
                 cacheable_query: Arc::new(cacheable_query),
@@ -245,6 +247,7 @@ pub fn proxy_run(
             tls_acceptor,
             function_catalog: Arc::clone(&function_catalog),
             cacheability_store,
+            clock_predicates: Arc::new(settings.clock_predicates.clone()),
         };
 
         // Accept connections on a dedicated scoped thread so the proxy thread is
@@ -325,6 +328,7 @@ struct ConnectionContext {
     tls_acceptor: Option<Arc<tls::TlsAcceptor>>,
     function_catalog: SharedFunctionCatalog,
     cacheability_store: Arc<CacheabilityStore>,
+    clock_predicates: Arc<ClockPredicatesSettings>,
 }
 
 impl ConnectionContext {
@@ -343,6 +347,7 @@ impl ConnectionContext {
             Arc::clone(&self.function_catalog),
             self.origin_database.clone(),
             Arc::clone(&self.cacheability_store),
+            Arc::clone(&self.clock_predicates),
         ));
     }
 }
@@ -489,7 +494,8 @@ mod tests {
     use super::pinned_queries_validate;
     use crate::catalog::{FunctionCatalog, FunctionVolatility};
     use crate::settings::{
-        CdcSettings, DynamicConfigHandle, ListenSettings, PgSettings, Settings, SslMode,
+        CdcSettings, ClockPredicatesSettings, DynamicConfigHandle, ListenSettings, PgSettings,
+        Settings, SslMode,
     };
 
     fn test_settings(pinned_queries: Option<Vec<String>>) -> Settings {
@@ -521,6 +527,7 @@ mod tests {
             metrics: None,
             dynamic: DynamicConfigHandle::test_default(),
             pinned_queries,
+            clock_predicates: ClockPredicatesSettings::default(),
             telemetry: false,
         }
     }

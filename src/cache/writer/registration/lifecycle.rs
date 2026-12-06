@@ -98,10 +98,11 @@ impl WriterRegistration {
             .cached_queries
             .get1(&fingerprint)
             .map(|cached| {
-                let join = cached.bound.predicates().join_region();
-                let cover = self.subsumption_check(core, fingerprint, &cached.bound, join);
+                let coverage = cached.relaxed.as_ref().unwrap_or(&cached.bound);
+                let join = coverage.predicates().join_region();
+                let cover = self.subsumption_check(core, fingerprint, coverage, join);
                 let pending = cover.is_none().then(|| {
-                    self.subsumption_pending_parent(core, fingerprint, &cached.bound, join)
+                    self.subsumption_pending_parent(core, fingerprint, coverage, join)
                 });
                 (cover, pending.flatten())
             })
@@ -133,6 +134,7 @@ impl WriterRegistration {
         cached.cached_bytes = 0;
         cached.registration_started_at = Some(started_at);
         cached.waiting_on = None;
+        let stamp_query = Arc::clone(cached.relaxed.as_ref().unwrap_or(&cached.bound));
         let population = Arc::clone(&cached.population);
         // Refcount unchanged — readmit reuses the existing relation_oids set.
         core.cache.cached_queries.insert_overwrite(cached);
@@ -141,7 +143,7 @@ impl WriterRegistration {
 
         let max_limit = at.serving.max_limit;
         if let Some(cover) = cover {
-            let result = subsumed_ready_mark(core, fingerprint, at, cover).await;
+            let result = subsumed_ready_mark(core, fingerprint, at, &stamp_query, cover).await;
             if matches!(result, SubsumptionResult::Subsumed { .. }) {
                 crate::metrics::handles()
                     .state

@@ -11,6 +11,7 @@ use rootcause::Report;
 use serde::{Deserialize, Serialize};
 
 mod cli;
+mod clock_predicates;
 mod dynamic;
 mod table_filter;
 mod toml_file;
@@ -18,6 +19,9 @@ mod toml_file;
 #[cfg(test)]
 mod tests;
 
+pub use clock_predicates::{
+    ClockPredicatesMode, ClockPredicatesSettings, ParseClockPredicatesModeError,
+};
 pub use dynamic::{
     DEFAULT_ADMISSION_THRESHOLD, DynamicConfig, DynamicConfigHandle, DynamicConfigPatch,
     LogReloadHandle, StaticConfigSnapshot,
@@ -279,6 +283,15 @@ pub struct MetricsSettings {
     pub socket: SocketAddr,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClockPredicatesToml {
+    #[serde(default)]
+    mode: Option<ClockPredicatesMode>,
+    #[serde(default)]
+    tables: Option<Vec<String>>,
+}
+
 /// Internal struct for TOML deserialization with optional replication settings.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -362,6 +375,9 @@ struct SettingsToml {
     /// (PGC-548). 0 disables the poll. Defaults to 5.
     #[serde(default)]
     role_poll_interval: Option<u64>,
+    /// Opt-in handling for clock functions (`now()`, etc.) in `WHERE` (ADR-075).
+    #[serde(default)]
+    clock_predicates: Option<ClockPredicatesToml>,
 }
 
 /// The origin-side subset of [`Settings`] that `--check` needs. Cache-side
@@ -436,4 +452,6 @@ pub struct Settings {
     /// role_poll_interval, or env PGCACHE_ROLE_POLL_INTERVAL; defaults to
     /// 5 seconds.
     pub role_poll_interval: Duration,
+    /// Opt-in handling for clock functions (`now()`, etc.) in `WHERE` (ADR-075).
+    pub clock_predicates: ClockPredicatesSettings,
 }

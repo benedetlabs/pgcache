@@ -5,18 +5,20 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Instant;
 
+use rootcause::Report;
 use tracing::{instrument, trace};
 
 use super::{
     PopulationTarget, QueryResolution, RegistrationIdentity, WriterRegistration,
     cached_query_insert,
 };
-use crate::cache::CacheResult;
 use crate::cache::admission::SubsumptionCover;
 use crate::cache::messages::{AdmitAction, RegisterRequest, SubsumptionResult};
 use crate::cache::types::{QueryMetrics, SharedResolvedQuery};
 use crate::cache::writer::core::WriterCore;
+use crate::cache::{CacheError, CacheResult};
 use crate::query::Fingerprint;
+use crate::query::transform::resolved_query_fixes_primary_key;
 use crate::timing::duration_to_ns_u64;
 
 /// What the subsumed path falls back to populating if stamping the subsumed
@@ -68,13 +70,15 @@ impl WriterRegistration {
         // the rest of the resolution is built once an entry will be created.
         let query = self.query_bind(core, &request).await?;
 
-        // Phase 2: Subsumption check
+        // Phase 2: Subsumption check (against the relaxed form when clock
+        // predicates were stripped, so covering parents match cleanly).
         let subsumption_start = Instant::now();
+        let coverage = query.relaxed.as_ref().unwrap_or(&query.bound);
         let cover = self.subsumption_check(
             core,
             fingerprint,
-            &query.bound,
-            query.bound.predicates().join_region(),
+            coverage,
+            coverage.predicates().join_region(),
         );
         crate::metrics::handles()
             .reg
@@ -88,14 +92,29 @@ impl WriterRegistration {
         }
         // Uncovered, but a parent still populating would cover it: the entry
         // waits for that parent's Ready instead of populating (PGC-496).
-        let pending_parent = cover.is_none().then(|| {
-            self.subsumption_pending_parent(
-                core,
-                fingerprint,
-                &query.bound,
-                query.bound.predicates().join_region(),
-            )
-        });
+        let pending_parent = cover
+            .is_none()
+            .then(|| {
+                self.subsumption_pending_parent(
+                    core,
+                    fingerprint,
+                    coverage,
+                    coverage.predicates().join_region(),
+                )
+            })
+            .flatten();
+
+        // Safety guardrail (ADR-075): relaxing a clock predicate without a
+        // covering parent or bounded primary-key filter would load the entire
+        // table from origin.
+        if query.relaxed.is_some()
+            && cover.is_none()
+            && pending_parent.is_none()
+            && !resolved_query_fixes_primary_key(coverage)
+        {
+            let _ = request.subsumption_tx.send(SubsumptionResult::NotSubsumed);
+            return Err(Report::from(CacheError::ClockPredicateUnbounded));
+        }
 
         let resolve_start = Instant::now();
         let resolution = self.query_resolve(core, fingerprint, query)?;
@@ -136,7 +155,7 @@ impl WriterRegistration {
 
         // Phase 3b: Admit
         let _ = request.subsumption_tx.send(SubsumptionResult::NotSubsumed);
-        self.query_admit(core, identity, resolution, pending_parent.flatten())
+        self.query_admit(core, identity, resolution, pending_parent)
             .await
     }
 

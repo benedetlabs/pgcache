@@ -303,7 +303,7 @@ impl WriterCore {
         };
 
         let old_generation = query.generation;
-        let sql = query.bound.sql();
+        let sql = query.relaxed.as_deref().unwrap_or(&query.bound).sql();
 
         // 1. Assign new generation (insert before removing old — keeps old gen valid for re-stamp)
         let new_generation = self.cache.generation_allocate();

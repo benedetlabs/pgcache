@@ -7,13 +7,17 @@ use super::CacheabilityError;
 use super::limit::limit_unsupported_form;
 #[cfg(feature = "proxy")]
 use crate::catalog::{FunctionCatalog, schema_is_builtin};
-use crate::catalog::{FunctionFacts, FunctionVolatility, is_settings_stable};
+use crate::catalog::{
+    FunctionFacts, FunctionVolatility, is_clock_predicate_function, is_settings_stable,
+};
 use crate::query::ast::rope::{
     Body, Case, FrameBound, Function, Join, JoinQual, NodeKind, Operator, Query, QueryTree, Scalar,
     ScalarKind, Select, SelectItem, Source, Where, WhereKind, Window,
 };
 use crate::query::ast::{Deparse, JoinType, LiteralValue, ScalarOp};
-use crate::query::transform::{scalar_is_term_fragment, where_subquery_is_term_fragment};
+use crate::query::transform::{
+    scalar_is_term_fragment, where_subtree_has_clock_call, where_subquery_is_term_fragment,
+};
 
 /// Reject queries that reference a PostgreSQL system catalog: a `pg_`
 /// prefix on the schema or the table name, anywhere in the tree.
@@ -57,6 +61,11 @@ fn pg_prefixed(s: &str) -> bool {
 #[derive(Clone, Copy)]
 enum ExprContext {
     WhereClause,
+    /// A single-table root `WHERE` conjunct containing a zero-arg clock builtin
+    /// (`now()`, `transaction_timestamp()`, `statement_timestamp()`), evaluated
+    /// under `clock_predicates.mode = "relax"` (ADR-075). Subqueries are
+    /// rejected so no extra table can hide inside a relaxed conjunct.
+    ClockWhere,
     JoinOn,
     SelectList,
 }
@@ -68,28 +77,30 @@ fn body_cacheable(
     body: Body<'_>,
     output: ExprContext,
     functions: &dyn FunctionFacts,
+    allow_clock_where: bool,
 ) -> Result<(), CacheabilityError> {
     match body {
-        Body::Select(select) => select_cacheable(select, output, functions),
+        Body::Select(select) => select_cacheable(select, output, functions, allow_clock_where),
         Body::Values(_) => Err(CacheabilityError::UnsupportedQueryType { kind: "VALUES" }),
         Body::SetOp(set_op) => {
             // LIMIT/OFFSET on branches makes them non-cacheable
             if set_op.left().has_limit() || set_op.right().has_limit() {
                 return Err(CacheabilityError::HasLimit);
             }
-            query_cacheable_at(set_op.left(), output, functions)?;
-            query_cacheable_at(set_op.right(), output, functions)
+            query_cacheable_at(set_op.left(), output, functions, false)?;
+            query_cacheable_at(set_op.right(), output, functions, false)
         }
     }
 }
 
 /// The statement's query: its SELECT list is the output the serve
 /// recomputes per hit, the one place a stable call is admitted.
-pub(super) fn query_cacheable(
+pub(super) fn query_cacheable_with(
     query: Query<'_>,
     functions: &dyn FunctionFacts,
+    allow_clock_where: bool,
 ) -> Result<(), CacheabilityError> {
-    query_cacheable_at(query, ExprContext::SelectList, functions)
+    query_cacheable_at(query, ExprContext::SelectList, functions, allow_clock_where)
 }
 
 /// A query whose SELECT list feeds the enclosing query: a subquery, a
@@ -99,7 +110,7 @@ fn nested_query_cacheable(
     query: Query<'_>,
     functions: &dyn FunctionFacts,
 ) -> Result<(), CacheabilityError> {
-    query_cacheable_at(query, ExprContext::WhereClause, functions)
+    query_cacheable_at(query, ExprContext::WhereClause, functions, false)
 }
 
 /// A query: its body, with `output` the context its SELECT list is judged
@@ -109,8 +120,9 @@ fn query_cacheable_at(
     query: Query<'_>,
     output: ExprContext,
     functions: &dyn FunctionFacts,
+    allow_clock_where: bool,
 ) -> Result<(), CacheabilityError> {
-    body_cacheable(query.body(), output, functions)?;
+    body_cacheable(query.body(), output, functions, allow_clock_where)?;
     for clause in query.order_by() {
         scalar_cacheable(clause.expr(), ExprContext::WhereClause, functions)?;
     }
@@ -128,10 +140,22 @@ fn select_cacheable(
     select: Select<'_>,
     output: ExprContext,
     functions: &dyn FunctionFacts,
+    allow_clock_where: bool,
 ) -> Result<(), CacheabilityError> {
     from_supported(select, functions)?;
     if let Some(where_clause) = select.where_clause() {
-        where_cacheable(where_clause, ExprContext::WhereClause, functions)?;
+        if allow_clock_where {
+            for conjunct in where_clause.conjuncts() {
+                let ctx = if where_subtree_has_clock_call(conjunct) {
+                    ExprContext::ClockWhere
+                } else {
+                    ExprContext::WhereClause
+                };
+                where_cacheable(conjunct, ctx, functions)?;
+            }
+        } else {
+            where_cacheable(where_clause, ExprContext::WhereClause, functions)?;
+        }
     }
     for item in select.items().into_iter().flatten() {
         if let SelectItem::Expr(expr) = item {
@@ -233,6 +257,11 @@ fn where_cacheable(
             .try_for_each(|operand| where_cacheable(operand, ctx, functions)),
         WhereKind::Unary(unary) => where_cacheable(unary.expr(), ctx, functions),
         WhereKind::Subquery(subquery) => {
+            if matches!(ctx, ExprContext::ClockWhere) {
+                return Err(CacheabilityError::UnsupportedSubquery {
+                    kind: "subquery in clock predicate",
+                });
+            }
             // The FROM-less wrapper over a session term folds to a literal
             // (PGC-580), like the scalar form.
             if where_subquery_is_term_fragment(subquery) {
@@ -292,6 +321,11 @@ fn scalar_cacheable(
             scalar_cacheable(operator.right(), ctx, functions)
         }
         ScalarKind::Subquery(subquery) => {
+            if matches!(ctx, ExprContext::ClockWhere) {
+                return Err(CacheabilityError::UnsupportedSubquery {
+                    kind: "subquery in clock predicate",
+                });
+            }
             subquery_inner_cacheable(subquery.query(), ctx, functions)
         }
         ScalarKind::Array(array) => array
@@ -344,6 +378,12 @@ fn function_cacheable(
             if matches!(ctx, ExprContext::SelectList)
                 && schema.is_none_or(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
                 && is_settings_stable(name)
+                && functions.call_only_builtins(schema, name, arg_count) => {}
+        Some(FunctionVolatility::Stable)
+            if matches!(ctx, ExprContext::ClockWhere)
+                && arg_count == 0
+                && schema.is_none_or(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
+                && is_clock_predicate_function(name)
                 && functions.call_only_builtins(schema, name, arg_count) => {}
         Some(FunctionVolatility::Stable) | None => {
             return Err(CacheabilityError::NonImmutableFunction {
@@ -481,6 +521,7 @@ mod tests {
     use crate::cache::query::CacheableQuery;
     use crate::catalog::{FunctionRow, PathFunctions};
     use crate::query::ast::query_tree_parse;
+    use crate::settings::{ClockPredicatesMode, ClockPredicatesSettings};
 
     /// A test catalog of common builtins.
     fn test_function_catalog() -> FunctionCatalog {
@@ -1523,5 +1564,120 @@ mod tests {
                 "should reject locking clause in subquery: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn test_clock_where_requires_relax_mode() {
+        let functions = FunctionCatalog::from_rows(vec![FunctionRow::test_builtin(
+            "now",
+            FunctionVolatility::Stable,
+        )]);
+        let tree = query_tree_parse("SELECT value FROM kv WHERE key = 'k1' AND expires_at < now()")
+            .expect("parse");
+
+        assert!(matches!(
+            CacheableQuery::cacheable_with(&tree, &functions, ClockPredicatesMode::Off),
+            Err(CacheabilityError::NonImmutableFunction { ref function }) if function == "now"
+        ));
+        assert!(CacheableQuery::cacheable_with(&tree, &functions, ClockPredicatesMode::Relax).is_ok());
+
+        let cq = CacheableQuery::try_new_with(
+            tree,
+            &functions,
+            &ClockPredicatesSettings::new(ClockPredicatesMode::Relax, None),
+        )
+        .expect("cacheable with relax");
+        assert!(cq.has_clock_where());
+    }
+
+    #[test]
+    fn test_clock_where_admitted_and_rejected_shapes() {
+        let functions = test_function_catalog();
+        let functions = FunctionCatalog::from_rows(
+            functions
+                .rows()
+                .iter()
+                .cloned()
+                .chain([
+                    FunctionRow::test_builtin("transaction_timestamp", FunctionVolatility::Stable),
+                    FunctionRow::test_builtin("statement_timestamp", FunctionVolatility::Stable),
+                ])
+                .collect(),
+        );
+
+        let admitted = [
+            "SELECT value FROM kv WHERE key = 'a' AND expires_at < now()",
+            "SELECT value FROM kv WHERE key = 'a' AND expires_at > now()",
+            "SELECT * FROM events WHERE created_at >= now() - interval '2 hours'",
+            "SELECT value FROM kv WHERE key = 'a' AND (expires_at IS NULL OR expires_at > pg_catalog.now())",
+            "SELECT value FROM kv WHERE key = 'a' AND expires_at < transaction_timestamp()",
+            "SELECT value FROM kv WHERE key = 'a' AND expires_at < statement_timestamp()",
+        ];
+        for sql in admitted {
+            let tree = query_tree_parse(sql).expect("parse");
+            let res = CacheableQuery::cacheable_with(&tree, &functions, ClockPredicatesMode::Relax);
+            assert!(res.is_ok(), "should admit under relax: {sql} ({res:?})");
+        }
+
+        let rejected = [
+            // Volatile and non-clock stable functions remain rejected
+            "SELECT value FROM kv WHERE key = 'a' AND id = random()",
+            "SELECT value FROM kv WHERE key = 'a' AND pg_backend_pid() > 0 AND expires_at < now()",
+            "SELECT value FROM kv WHERE key = 'a' AND (pg_backend_pid() > 0 OR expires_at < now())",
+            "SELECT value FROM kv WHERE key = 'a' AND to_char(now(), 'YYYY') = '2026'",
+            // Subquery inside clock conjunct is rejected
+            "SELECT value FROM kv WHERE key = 'a' AND (expires_at < now() OR id IN (SELECT id FROM other))",
+            // Non-single-table or outside root WHERE
+            "SELECT kv.value FROM kv JOIN other ON kv.id = other.id WHERE kv.expires_at < now()",
+            "WITH x AS (SELECT * FROM kv WHERE expires_at < now()) SELECT * FROM x",
+            "SELECT key FROM kv GROUP BY key HAVING max(expires_at) < now()",
+            "SELECT value FROM kv WHERE key = 'a' ORDER BY now()",
+            "SELECT value FROM kv WHERE expires_at < now() UNION ALL SELECT value FROM kv WHERE expires_at < now()",
+        ];
+        for sql in rejected {
+            let tree = query_tree_parse(sql).expect("parse");
+            let res = CacheableQuery::cacheable_with(&tree, &functions, ClockPredicatesMode::Relax);
+            assert!(res.is_err(), "should reject even under relax: {sql}");
+        }
+    }
+
+    #[test]
+    fn test_clock_where_user_overload_shadowing_now_is_rejected() {
+        let functions = FunctionCatalog::from_rows(vec![
+            FunctionRow::test_builtin("now", FunctionVolatility::Stable),
+            FunctionRow::test_user("custom", "now", FunctionVolatility::Stable),
+        ]);
+        let on_path = PathFunctions {
+            catalog: &functions,
+            search_path: &["custom", "public"],
+        };
+        let tree = query_tree_parse("SELECT value FROM kv WHERE key = 'a' AND expires_at < now()")
+            .expect("parse");
+        let res = CacheableQuery::cacheable_with(&tree, &on_path, ClockPredicatesMode::Relax);
+        assert!(matches!(
+            res,
+            Err(CacheabilityError::NonImmutableFunction { ref function }) if function == "now"
+        ));
+    }
+
+    #[test]
+    fn test_clock_where_table_filter_restricts_tables() {
+        let functions = FunctionCatalog::from_rows(vec![FunctionRow::test_builtin(
+            "now",
+            FunctionVolatility::Stable,
+        )]);
+        let settings = ClockPredicatesSettings::new(
+            ClockPredicatesMode::Relax,
+            Some(&["public.kv".to_owned()]),
+        );
+
+        let allowed = query_tree_parse("SELECT * FROM kv WHERE key = 'a' AND expires_at < now()")
+            .expect("parse");
+        assert!(CacheableQuery::try_new_with(allowed, &functions, &settings).is_ok());
+
+        let disallowed =
+            query_tree_parse("SELECT * FROM other WHERE key = 'a' AND expires_at < now()")
+                .expect("parse");
+        assert!(CacheableQuery::try_new_with(disallowed, &functions, &settings).is_err());
     }
 }

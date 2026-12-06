@@ -2,16 +2,17 @@ use std::fmt;
 
 use ecow::EcoString;
 
-/// One `allowed_tables` / `excluded_tables` entry, lowercased: `table`
-/// names the table in any schema, `schema.table` in that schema alone.
+/// One `allowed_tables` / `excluded_tables` / `clock_predicates.tables` entry,
+/// lowercased: `table` names the table in any schema, `schema.table` in that
+/// schema alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TableEntry {
-    schema: Option<EcoString>,
-    name: EcoString,
+pub(super) struct TableEntry {
+    pub(super) schema: Option<EcoString>,
+    pub(super) name: EcoString,
 }
 
 impl TableEntry {
-    fn parse(entry: &str) -> Self {
+    pub(super) fn parse(entry: &str) -> Self {
         let entry = entry.trim();
         match entry.rsplit_once('.') {
             Some((schema, name)) => Self {
@@ -25,8 +26,24 @@ impl TableEntry {
         }
     }
 
-    fn name_matches(&self, name: &str) -> bool {
+    pub(super) fn name_matches(&self, name: &str) -> bool {
         eq_lowercased(&self.name, name)
+    }
+
+    pub(super) fn matches_resolved(&self, schema: &str, name: &str) -> bool {
+        self.name_matches(name)
+            && self
+                .schema
+                .as_deref()
+                .is_none_or(|entry_schema| eq_lowercased(entry_schema, schema))
+    }
+
+    pub(super) fn matches_written(&self, schema: Option<&str>, name: &str) -> bool {
+        self.name_matches(name)
+            && match (&self.schema, schema) {
+                (Some(entry_schema), Some(schema)) => eq_lowercased(entry_schema, schema),
+                (None, _) | (_, None) => true,
+            }
     }
 
     /// Whether every table this entry names is one `other` names too.
@@ -44,7 +61,7 @@ impl fmt::Display for TableEntry {
     }
 }
 
-fn entries_parse(tables: Option<&[String]>) -> Vec<TableEntry> {
+pub(super) fn entries_parse(tables: Option<&[String]>) -> Vec<TableEntry> {
     tables
         .unwrap_or_default()
         .iter()
@@ -55,7 +72,7 @@ fn entries_parse(tables: Option<&[String]>) -> Vec<TableEntry> {
 
 /// Compares without allocating a lowercased copy of `raw`: the query-level
 /// check runs on every cacheable request.
-fn eq_lowercased(lowered: &str, raw: &str) -> bool {
+pub(super) fn eq_lowercased(lowered: &str, raw: &str) -> bool {
     lowered.chars().eq(raw.chars().flat_map(char::to_lowercase))
 }
 

@@ -279,6 +279,17 @@ fn config_file_render(args: &CliArgs) -> ConfigResult<String> {
         doc.insert("metrics", toml_edit::Item::Table(metrics));
     }
 
+    if args.clock_predicates_mode.is_some() || args.clock_predicates_tables.is_some() {
+        let mut clock = toml_edit::Table::new();
+        if let Some(mode) = args.clock_predicates_mode {
+            clock.insert("mode", string_item(mode.as_str()));
+        }
+        if let Some(tables) = list_item(csv_parse(args.clock_predicates_tables.clone())) {
+            clock.insert("tables", tables);
+        }
+        doc.insert("clock_predicates", toml_edit::Item::Table(clock));
+    }
+
     Ok(format!("{CREATED_HEADER}{doc}"))
 }
 

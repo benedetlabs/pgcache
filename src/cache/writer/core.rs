@@ -37,8 +37,11 @@ use crate::pg;
 use crate::pg::Lsn;
 use crate::pg::cdc::MESSAGE_PREFIX;
 use crate::pg::protocol::ByteString;
+use crate::query::ast::rope::{Body, Source};
+use crate::query::resolve::{ResolvedQuery, TableSlot};
+use crate::query::transform::query_tree_is_single_base_table_select;
 use crate::query::{Fingerprint, FingerprintSet};
-use crate::settings::{PgSettings, Settings, TableFilter};
+use crate::settings::{ClockPredicatesMode, ClockPredicatesSettings, PgSettings, Settings, TableFilter};
 
 /// Deterministic fault injection for the restart supervisor: kill the writer on
 /// a sentinel CDC insert so a test can drive a real subsystem death → rebuild.
@@ -436,6 +439,8 @@ pub(super) struct WriterCore {
     pub(super) origin_search_path: Arc<[EcoString]>,
     /// The table filter `filtered_tables_evict` last finished acting on.
     pub(super) table_filter_applied: TableFilter,
+    /// Opt-in configuration for clock functions (`now()`, etc.) in `WHERE` (ADR-075).
+    pub(super) clock_predicates: ClockPredicatesSettings,
 }
 
 /// Whether a parked population (a queued merge or a gated ready entry) at
@@ -639,6 +644,7 @@ impl WriterCore {
             function_presence: HashSet::new(),
             origin_search_path,
             table_filter_applied: settings.dynamic.load().table_filter.clone(),
+            clock_predicates: settings.clock_predicates.clone(),
         };
         core.rls_startup_load()
             .await
@@ -685,6 +691,37 @@ impl WriterCore {
         }
         set.clear();
         self.candidate_scratch.push(set);
+    }
+
+    /// Whether clock-predicate relaxation applies to `bound` on its resolved
+    /// table (single base-table SELECT whose table matches `[clock_predicates]`).
+    pub(super) fn clock_predicates_mode_for(&self, bound: &ResolvedQuery) -> ClockPredicatesMode {
+        if self.clock_predicates.mode != ClockPredicatesMode::Relax
+            || !query_tree_is_single_base_table_select(bound.tree())
+        {
+            return ClockPredicatesMode::Off;
+        }
+        let Body::Select(select) = bound.tree().root().body() else {
+            return ClockPredicatesMode::Off;
+        };
+        let Some(Source::Table(table_ref)) = select.from().next() else {
+            return ClockPredicatesMode::Off;
+        };
+        let Some(slot) = bound.bindings().source(table_ref.id()) else {
+            return ClockPredicatesMode::Off;
+        };
+        match bound.bindings().slot(slot) {
+            Some(TableSlot::Base { table, .. })
+                if self
+                    .clock_predicates
+                    .allows_table(&table.schema, &table.name) =>
+            {
+                ClockPredicatesMode::Relax
+            }
+            Some(TableSlot::Base { .. } | TableSlot::Derived { .. }) | None => {
+                ClockPredicatesMode::Off
+            }
+        }
     }
 
     /// Whether the population identified by `(fingerprint, generation)` is still

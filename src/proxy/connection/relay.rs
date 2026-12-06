@@ -28,6 +28,7 @@ use super::{
 };
 use crate::cache::query::CacheableQuery;
 use crate::catalog::SharedFunctionCatalog;
+use crate::settings::ClockPredicatesSettings;
 #[cfg(feature = "fault-injection")]
 use crate::pg::protocol::encode::notice_response_encode;
 use crate::proxy::CacheabilityStore;
@@ -154,6 +155,7 @@ async fn handle_connection(
     function_catalog: SharedFunctionCatalog,
     origin_database: EcoString,
     cacheability_store: Arc<CacheabilityStore>,
+    clock_predicates: Arc<ClockPredicatesSettings>,
 ) -> ConnectionResult<()> {
     // Track active connections - guard ensures decrement on any exit path
     crate::metrics::handles().conn.active.increment(1.0);
@@ -182,6 +184,7 @@ async fn handle_connection(
         origin_database,
         cacheability_store,
         dispatch_handle.clone(),
+        clock_predicates,
     );
 
     // Reused for every query's reply: allocated once here instead of a per-query
@@ -292,7 +295,8 @@ async fn handle_connection(
                 // message time, because every earlier response (a pipelined
                 // BEGIN's RFQ, an error that failed the block) has been sealed
                 // by the time the slot reaches the head.
-                if let Err(reason) = state.transaction_serve_check() {
+                let has_clock_where = msg.cacheable_query().is_some_and(CacheableQuery::has_clock_where);
+                if let Err(reason) = state.transaction_serve_check(has_clock_where) {
                     let m = crate::metrics::handles();
                     match reason {
                         TransactionForwardReason::Failed => m.txn.forward_failed.increment(1),
@@ -301,6 +305,9 @@ async fn handle_connection(
                         }
                         TransactionForwardReason::IsolationStrict => {
                             m.txn.forward_isolation_strict.increment(1);
+                        }
+                        TransactionForwardReason::ClockPredicate => {
+                            m.query.uncacheable.increment(1);
                         }
                     }
                     debug!(?reason, "in-transaction read forwarded to origin");
@@ -507,6 +514,7 @@ pub async fn connection_task(
     function_catalog: SharedFunctionCatalog,
     origin_database: EcoString,
     cacheability_store: Arc<CacheabilityStore>,
+    clock_predicates: Arc<ClockPredicatesSettings>,
 ) {
     debug!("task spawn");
 
@@ -539,6 +547,7 @@ pub async fn connection_task(
         function_catalog,
         origin_database,
         cacheability_store,
+        clock_predicates,
     )
     .await;
 
@@ -636,6 +645,7 @@ impl ConnectionState {
         origin_database: EcoString,
         cacheability_store: Arc<CacheabilityStore>,
         dispatch_handle: CacheDispatchHandle,
+        clock_predicates: Arc<ClockPredicatesSettings>,
     ) -> Self {
         Self {
             origin_write_buf: VecDeque::new(),
@@ -655,6 +665,7 @@ impl ConnectionState {
             session_settings: SessionSettings::new(),
             telemetry: QueryTelemetry::new(),
             function_catalog,
+            clock_predicates,
             extended: ExtendedPending::new(),
             origin_database,
             cache_disabled: false,
@@ -709,6 +720,7 @@ impl ConnectionState {
             data,
             &mut self.cacheability_cache,
             &self.function_catalog.load(),
+            &self.clock_predicates,
         )
         .await
         {
@@ -814,6 +826,7 @@ impl ConnectionState {
                 &msg.data,
                 &mut self.cacheability_cache,
                 &self.function_catalog.load(),
+                &self.clock_predicates,
             )
             .await;
             self.proxy_mode = self.simple_query_route(analyzed, msg);

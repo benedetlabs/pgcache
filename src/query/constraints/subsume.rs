@@ -197,6 +197,37 @@ impl TableRanges {
             .iter()
             .filter_map(|entry| Some((&entry.column, entry.bare.as_ref()?)))
     }
+
+    /// Whether every column of `pk_columns` is pinned to a finite set of
+    /// non-NULL values (`Equal` or `InSet`, or any column `Empty`), with the
+    /// Cartesian product of set sizes at most `max_combinations`.
+    pub fn pk_fixed_max_rows(&self, pk_columns: &[EcoString], max_combinations: usize) -> bool {
+        if pk_columns.is_empty() {
+            return false;
+        }
+        let mut combinations: usize = 1;
+        for column in pk_columns {
+            match self.column(column.as_str()).and_then(|c| c.bare.as_ref()) {
+                Some(ColumnRange::Empty) => return true,
+                Some(ColumnRange::Equal(_)) => {}
+                Some(ColumnRange::InSet(values)) if !values.is_empty() => {
+                    combinations = combinations.saturating_mul(values.len());
+                    if combinations > max_combinations {
+                        return false;
+                    }
+                }
+                Some(
+                    ColumnRange::Unknown
+                    | ColumnRange::Unconstrained
+                    | ColumnRange::Null
+                    | ColumnRange::Range { .. }
+                    | ColumnRange::InSet(_),
+                )
+                | None => return false,
+            }
+        }
+        combinations <= max_combinations
+    }
 }
 
 /// Whether a parent region `cached` holds every row of a reference whose

@@ -13,10 +13,10 @@ use rootcause::Report;
 use super::dynamic::{DynamicConfig, DynamicConfigHandle, StaticBaseline};
 use super::toml_file::config_file_create;
 use super::{
-    BoxedError, CachePolicy, CdcSettings, ConfigError, ConfigResult, DEFAULT_PUBLICATION_NAME,
-    DEFAULT_SLOT_NAME, ListenSettings, MetricsSettings, PgSettings, PgSettingsPartial,
-    PreflightSettings, RunMode, Settings, SettingsToml, SslMode, StaticConfigSnapshot, TableFilter,
-    toml_parse_error,
+    BoxedError, CachePolicy, CdcSettings, ClockPredicatesMode, ClockPredicatesSettings,
+    ClockPredicatesToml, ConfigError, ConfigResult, DEFAULT_PUBLICATION_NAME, DEFAULT_SLOT_NAME,
+    ListenSettings, MetricsSettings, PgSettings, PgSettingsPartial, PreflightSettings, RunMode,
+    Settings, SettingsToml, SslMode, StaticConfigSnapshot, TableFilter, toml_parse_error,
 };
 use crate::result::MapIntoReport;
 
@@ -159,6 +159,8 @@ pub(super) struct CliArgs {
     pub(super) dynamic: DynamicArgs,
     pub(super) pinned_queries: Option<String>,
     pub(super) pinned_tables: Option<String>,
+    pub(super) clock_predicates_mode: Option<ClockPredicatesMode>,
+    pub(super) clock_predicates_tables: Option<String>,
     pub(super) telemetry_off: bool,
     pub(super) check: bool,
     pub(super) cleanup: bool,
@@ -481,6 +483,10 @@ fn cli_args_parse() -> ConfigResult<(CliArgs, ConfigFile)> {
             Long("metrics_socket") => args.metrics_socket = Some(arg_parse(&mut parser)?),
             Long("pinned_queries") => args.pinned_queries = Some(arg_string(&mut parser)?),
             Long("pinned_tables") => args.pinned_tables = Some(arg_string(&mut parser)?),
+            Long("clock_predicates_mode") => args.clock_predicates_mode = Some(arg_enum(&mut parser)?),
+            Long("clock_predicates_tables") => {
+                args.clock_predicates_tables = Some(arg_string(&mut parser)?);
+            }
             Long("telemetry_off") => args.telemetry_off = true,
             Long("check") => args.check = true,
             Long("cleanup") => args.cleanup = true,
@@ -720,6 +726,21 @@ pub(super) fn settings_build(
     Ok(settings)
 }
 
+/// Clock-predicate settings, CLI over TOML for mode and tables.
+fn clock_predicates_resolve(
+    cli_mode: Option<ClockPredicatesMode>,
+    cli_tables: Option<String>,
+    toml: Option<ClockPredicatesToml>,
+) -> ClockPredicatesSettings {
+    let (toml_mode, toml_tables) = match toml {
+        Some(t) => (t.mode, t.tables),
+        None => (None, None),
+    };
+    let mode = cli_mode.or(toml_mode).unwrap_or_default();
+    let tables = csv_parse(cli_tables).or(toml_tables);
+    ClockPredicatesSettings::new(mode, tables.as_deref())
+}
+
 /// Pinned queries from explicit queries plus `SELECT *` for each pinned table,
 /// CLI over TOML for each list.
 fn pinned_queries_resolve(
@@ -850,6 +871,11 @@ fn settings_build_with_config(
             config.pinned_queries.take(),
             config.pinned_tables.take(),
         ),
+        clock_predicates: clock_predicates_resolve(
+            args.clock_predicates_mode,
+            args.clock_predicates_tables,
+            config.clock_predicates.take(),
+        ),
         telemetry: telemetry_resolve(args.telemetry_off, config.telemetry),
     })
 }
@@ -897,6 +923,11 @@ fn settings_build_cli_only(args: CliArgs, statics: StaticConfigSnapshot) -> Conf
         // No config file in CLI-only mode.
         dynamic: DynamicConfigHandle::new(dynamic, None, args.dynamic),
         pinned_queries: pinned_queries_resolve(args.pinned_queries, args.pinned_tables, None, None),
+        clock_predicates: clock_predicates_resolve(
+            args.clock_predicates_mode,
+            args.clock_predicates_tables,
+            None,
+        ),
         telemetry: telemetry_resolve(args.telemetry_off, None),
     })
 }
@@ -991,6 +1022,8 @@ impl Settings {
             [--excluded_tables TABLE1,TABLE2,...] (never cache queries on these tables; wins over --allowed_tables) \n \
             [--pinned_queries QUERY1;QUERY2;...] (pin queries in cache at startup, semicolon-separated) \n \
             [--pinned_tables TABLE1,TABLE2,...] (pin SELECT * FROM table for each table) \n \
+            [--clock_predicates_mode off|relax] (default: off; allow opt-in clock predicates like now() in WHERE) \n \
+            [--clock_predicates_tables TABLE1,TABLE2,...] (restrict clock predicates to these tables) \n \
             [--log_level LEVEL] (e.g., debug, info, pgcache_lib::cache=debug) \n \
             [--telemetry_off] (disable anonymous telemetry) \n \
             [--check] (check the origin is ready for pgcache, print a report and exit; cache settings not needed) \n \

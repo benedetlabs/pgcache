@@ -18,6 +18,7 @@ use crate::{
         CustomSettingEffect, CustomSettingEffects, IsolationEffect, SettingsEffect,
         StatementEffects, WriteClass,
     },
+    settings::ClockPredicatesSettings,
 };
 
 /// The settings effect of the `set_config` calls in a converted statement:
@@ -144,9 +145,10 @@ pub(super) async fn handle_query(
     data: &BytesMut,
     cacheability_cache: &mut CacheabilityCache,
     function_catalog: &Arc<FunctionCatalog>,
+    clock_predicates: &ClockPredicatesSettings,
 ) -> Result<Action, ParseError> {
     let query = query_sql_extract(data).ok_or(ParseError::InvalidUtf8)?;
-    analyze(query, cacheability_cache, function_catalog)
+    analyze(query, cacheability_cache, function_catalog, clock_predicates)
 }
 
 /// Whether the statement text contains a `set_config` call (case-insensitive),
@@ -181,6 +183,7 @@ pub(super) fn analyze(
     sql: &str,
     cacheability_cache: &mut CacheabilityCache,
     function_catalog: &Arc<FunctionCatalog>,
+    clock_predicates: &ClockPredicatesSettings,
 ) -> Result<Action, ParseError> {
     cacheability_cache.catalog_reconcile(function_catalog);
     cacheability_cache.epoch_reconcile();
@@ -244,7 +247,7 @@ pub(super) fn analyze(
             if let Some(spec) = explain_spec_extract(&query) {
                 Action::Explain(Arc::new(spec))
             } else {
-                match CacheableQuery::classify(&query, function_catalog.as_ref()) {
+                match CacheableQuery::classify_with(&query, function_catalog.as_ref(), clock_predicates) {
                     Ok(cacheable_query) => Action::CacheCheck(Arc::new(cacheable_query)),
                     Err(cacheability_error) => {
                         debug!(%cacheability_error, "uncacheable SELECT");
@@ -378,8 +381,20 @@ mod tests {
         let mut first = CacheabilityCache::new(Arc::clone(&store));
         let mut second = CacheabilityCache::new(Arc::clone(&store));
 
-        let a = analyze(sql, &mut first, &fv).expect("analyze on the first connection");
-        let b = analyze(sql, &mut second, &fv).expect("analyze on the second connection");
+        let a = analyze(
+            sql,
+            &mut first,
+            &fv,
+            &ClockPredicatesSettings::default(),
+        )
+        .expect("analyze on the first connection");
+        let b = analyze(
+            sql,
+            &mut second,
+            &fv,
+            &ClockPredicatesSettings::default(),
+        )
+        .expect("analyze on the second connection");
 
         let (Action::CacheCheck(a), Action::CacheCheck(b)) = (a, b) else {
             panic!("expected a cacheable verdict for a plain SELECT");
@@ -402,7 +417,13 @@ mod tests {
         let overshoot = CACHEABILITY_MEMO_CAPACITY.get() * 2;
         for i in 0..overshoot {
             let sql = format!("SELECT a FROM t WHERE id = {i}");
-            analyze(&sql, &mut memo, &fv).expect("analyze a distinct literal");
+            analyze(
+                &sql,
+                &mut memo,
+                &fv,
+                &ClockPredicatesSettings::default(),
+            )
+            .expect("analyze a distinct literal");
         }
 
         assert_eq!(
@@ -425,8 +446,9 @@ mod tests {
         let fv = empty_catalog();
 
         let mut memo = CacheabilityCache::new(Arc::clone(&store));
-        analyze("SELECT a FROM t WHERE id = 1", &mut memo, &fv).expect("analyze");
-        analyze("SELECT a FROM t WHERE id = 2", &mut memo, &fv).expect("analyze");
+        let defaults = ClockPredicatesSettings::default();
+        analyze("SELECT a FROM t WHERE id = 1", &mut memo, &fv, &defaults).expect("analyze");
+        analyze("SELECT a FROM t WHERE id = 2", &mut memo, &fv, &defaults).expect("analyze");
         assert_eq!(store.len(), 2);
 
         drop(memo);
@@ -446,8 +468,9 @@ mod tests {
 
         let mut first = CacheabilityCache::new(Arc::clone(&store));
         let mut second = CacheabilityCache::new(Arc::clone(&store));
-        analyze(sql, &mut first, &fv).expect("analyze");
-        analyze(sql, &mut second, &fv).expect("analyze");
+        let defaults = ClockPredicatesSettings::default();
+        analyze(sql, &mut first, &fv, &defaults).expect("analyze");
+        analyze(sql, &mut second, &fv, &defaults).expect("analyze");
 
         drop(first);
         assert_eq!(store.len(), 1, "the other connection still references it");
@@ -463,14 +486,15 @@ mod tests {
         let store = Arc::new(CacheabilityStore::new());
         let fv = empty_catalog();
         let mut memo = CacheabilityCache::new(Arc::clone(&store));
-        analyze("SELECT a FROM t WHERE id = 1", &mut memo, &fv).expect("analyze");
+        let defaults = ClockPredicatesSettings::default();
+        analyze("SELECT a FROM t WHERE id = 1", &mut memo, &fv, &defaults).expect("analyze");
 
         store.pressure_observed(true);
         assert_eq!(store.len(), 0, "store cleared");
         assert_eq!(memo.entry_count(), 1, "connection has not noticed yet");
 
         // Next query on that connection reconciles the epoch and drains.
-        analyze("SELECT a FROM t WHERE id = 2", &mut memo, &fv).expect("analyze");
+        analyze("SELECT a FROM t WHERE id = 2", &mut memo, &fv, &defaults).expect("analyze");
         assert_eq!(memo.entry_count(), 1, "drained, then re-populated with one");
         assert_eq!(store.len(), 1);
     }
@@ -481,21 +505,52 @@ mod tests {
     #[test]
     fn test_catalog_change_drops_verdicts_once() {
         let store = Arc::new(CacheabilityStore::new());
+        let defaults = ClockPredicatesSettings::default();
         let first_catalog = empty_catalog();
         let mut first = CacheabilityCache::new(Arc::clone(&store));
         let mut second = CacheabilityCache::new(Arc::clone(&store));
-        analyze("SELECT a FROM t WHERE id = 1", &mut first, &first_catalog).expect("analyze");
-        analyze("SELECT a FROM t WHERE id = 2", &mut second, &first_catalog).expect("analyze");
+        analyze(
+            "SELECT a FROM t WHERE id = 1",
+            &mut first,
+            &first_catalog,
+            &defaults,
+        )
+        .expect("analyze");
+        analyze(
+            "SELECT a FROM t WHERE id = 2",
+            &mut second,
+            &first_catalog,
+            &defaults,
+        )
+        .expect("analyze");
         assert_eq!(store.len(), 2);
 
         let second_catalog = empty_catalog();
-        analyze("SELECT a FROM t WHERE id = 1", &mut first, &second_catalog).expect("analyze");
+        analyze(
+            "SELECT a FROM t WHERE id = 1",
+            &mut first,
+            &second_catalog,
+            &defaults,
+        )
+        .expect("analyze");
         assert_eq!(store.len(), 1, "dropped, then one re-interned");
-        analyze("SELECT a FROM t WHERE id = 2", &mut second, &second_catalog).expect("analyze");
+        analyze(
+            "SELECT a FROM t WHERE id = 2",
+            &mut second,
+            &second_catalog,
+            &defaults,
+        )
+        .expect("analyze");
         assert_eq!(store.len(), 2, "the second connection does not drop again");
 
         let mut fresh = CacheabilityCache::new(Arc::clone(&store));
-        analyze("SELECT a FROM t WHERE id = 3", &mut fresh, &second_catalog).expect("analyze");
+        analyze(
+            "SELECT a FROM t WHERE id = 3",
+            &mut fresh,
+            &second_catalog,
+            &defaults,
+        )
+        .expect("analyze");
         assert_eq!(
             store.len(),
             3,
@@ -505,7 +560,13 @@ mod tests {
 
     fn analyze_fresh(sql: &str, fv: &Arc<FunctionCatalog>) -> Action {
         let store = Arc::new(CacheabilityStore::new());
-        analyze(sql, &mut CacheabilityCache::new(store), fv).expect("analyze sql")
+        analyze(
+            sql,
+            &mut CacheabilityCache::new(store),
+            fv,
+            &ClockPredicatesSettings::default(),
+        )
+        .expect("analyze sql")
     }
 
     #[test]
@@ -821,14 +882,48 @@ mod tests {
             ("INSERT INTO t (a) VALUES (1)", "ForwardWrite", 0),
             ("SELECT * FROM t WHERE a = 1", "CacheCheck", 1),
         ];
+        let defaults = ClockPredicatesSettings::default();
         for (sql, expected, memoized) in cases {
-            let action = analyze(sql, &mut cache, &fv).expect("analyze");
+            let action = analyze(sql, &mut cache, &fv, &defaults).expect("analyze");
             assert_eq!(
                 (discriminant_name(&action), cache.entry_count()),
                 (expected, memoized),
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn test_analyze_clock_predicates_mode_and_tables() {
+        use crate::catalog::FunctionRow;
+        use crate::settings::ClockPredicatesMode;
+
+        let fv = Arc::new(FunctionCatalog::from_rows(vec![FunctionRow::test_builtin(
+            "now",
+            FunctionVolatility::Stable,
+        )]));
+        let kv_sql = "SELECT value FROM kv WHERE key = 'a' AND expires_at < now()";
+        let other_sql = "SELECT value FROM other WHERE key = 'a' AND expires_at < now()";
+
+        let analyze_with = |sql: &str, cp: &ClockPredicatesSettings| {
+            let store = Arc::new(CacheabilityStore::new());
+            analyze(sql, &mut CacheabilityCache::new(store), &fv, cp).expect("analyze")
+        };
+
+        assert!(matches!(
+            analyze_with(kv_sql, &ClockPredicatesSettings::default()),
+            Action::Forward(ForwardReason::UncacheableSelect, _)
+        ));
+
+        let relax_kv = ClockPredicatesSettings::new(ClockPredicatesMode::Relax, Some(&["kv".to_owned()]));
+        match analyze_with(kv_sql, &relax_kv) {
+            Action::CacheCheck(cq) => assert!(cq.has_clock_where()),
+            other => panic!("expected CacheCheck for kv, got {}", discriminant_name(&other)),
+        }
+        assert!(matches!(
+            analyze_with(other_sql, &relax_kv),
+            Action::Forward(ForwardReason::UncacheableSelect, _)
+        ));
     }
 
     /// A forward's reason and effects, or the other actions' names.

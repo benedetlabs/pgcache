@@ -75,6 +75,9 @@ pub(super) struct QueryResolution {
     pub(super) function_oids: Vec<FunctionOid>,
     /// The canonical plain tree with its bindings (ADR-057).
     pub(super) bound: SharedResolvedQuery,
+    /// Clock-predicate-relaxed form (ADR-075), when `WHERE` clock calls were
+    /// stripped for population/CDC/subsumption; `None` otherwise.
+    pub(super) relaxed: Option<SharedResolvedQuery>,
     /// See `CachedQuery.read_facts`.
     pub(super) read_facts: SharedReadFacts,
     /// See `CachedQuery.population`.
@@ -131,6 +134,7 @@ pub(super) fn cached_query_insert(
         relation_oids: resolution.relation_oids,
         function_oids: resolution.function_oids,
         bound: resolution.bound,
+        relaxed: resolution.relaxed,
         read_facts: resolution.read_facts,
         population: resolution.population,
         serve_shape: resolution.serve_shape,
@@ -244,6 +248,7 @@ fn register_failure_log(key: impl std::fmt::Display, error: &CacheError) {
             | CacheError::FunctionNotImmutable { .. }
             | CacheError::CanonicalUncacheable { .. }
             | CacheError::SessionTermValues { .. }
+            | CacheError::ClockPredicateUnbounded
             | CacheError::AliasStale
     ) {
         debug!(

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use ecow::EcoString;
 use lru::LruCache;
@@ -8,6 +9,7 @@ use super::cacheability_memo::CacheabilityCache;
 use super::{ProxyMode, ProxyStatus};
 use crate::catalog::SharedFunctionCatalog;
 use crate::query::write::IsolationLevel;
+use crate::settings::ClockPredicatesSettings;
 use crate::{
     cache::{CacheDispatchHandle, CacheMessage},
     pg::protocol::{
@@ -111,6 +113,9 @@ pub(super) struct ConnectionState {
 
     /// Function volatility map for cacheability checks
     function_catalog: SharedFunctionCatalog,
+
+    /// Opt-in configuration for clock functions in `WHERE` (ADR-075)
+    clock_predicates: Arc<ClockPredicatesSettings>,
 
     /// Extended query protocol pipeline state
     extended: ExtendedPending,

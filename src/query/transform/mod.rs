@@ -1,3 +1,4 @@
+mod clock_relax;
 mod constant_fold;
 mod function_inline;
 mod literal_canon;
@@ -34,6 +35,12 @@ error_set! {
 /// Result type with location-tracking error reports for AST transform operations.
 pub type AstTransformResult<T> = Result<T, Report<AstTransformError>>;
 
+pub(crate) use clock_relax::{
+    query_tree_has_clock_where, query_tree_is_single_base_table_select,
+    where_subtree_has_clock_call,
+};
+#[cfg(any(feature = "proxy", test))]
+pub(crate) use clock_relax::{query_clock_predicates_relax, resolved_query_fixes_primary_key};
 pub(crate) use constant_fold::literal_arithmetic_fold;
 pub use function_inline::{
     FunctionBody, FunctionBodyError, FunctionInlineError, FunctionSource, Inlined, InlinedCall,
